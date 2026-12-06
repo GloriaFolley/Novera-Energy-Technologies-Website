@@ -5718,8 +5718,15 @@ def internal_error(error):
 #robots text
 #==================================
 @app.route('/robots.txt')
-def robots():
-    return app.send_static_file('robots.txt')
+def robots_txt():
+    content = """User-agent: *
+Allow: /
+
+Sitemap: https://noveraenergytech.com/sitemap.xml
+"""
+    return content, 200, {
+        'Content-Type': 'text/plain; charset=utf-8'
+    }
 
 
 # ============================================================
