@@ -5715,6 +5715,12 @@ def internal_error(error):
         else "Internal server error.",
         500
     )
+#robots text
+#==================================
+@app.route('/robots.txt')
+def robots():
+    return app.send_static_file('robots.txt')
+
 
 # ============================================================
 # GOOGLE XML SITEMAP
