@@ -1863,13 +1863,12 @@ def training_apply():
     # --------------------------------------------------------
 
     email_sent = False
+    
 
    if os.getenv("RESEND_API_KEY"):
-
-        email_sent, _ = send_training_application_email(
-            application
-        )
-
+    email_sent, _ = send_training_application_email(
+        application
+    )
 
         db = get_db()
 
