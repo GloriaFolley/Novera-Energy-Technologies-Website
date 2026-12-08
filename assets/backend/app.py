@@ -1,9 +1,8 @@
 from pathlib import Path
 from functools import wraps
 from datetime import datetime, timezone, timedelta
-from email.message import EmailMessage
 import os
-import smtplib
+import resend
 import sqlite3
 import secrets
 import hashlib
@@ -936,88 +935,38 @@ def create_notification(
 # ============================================================
 # EMAIL
 # ============================================================
-
 def send_email(
     recipient,
     subject,
     body,
     reply_to=None
 ):
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
 
-    smtp_host = os.getenv(
-        "MAIL_SERVER",
-        ""
-    ).strip()
-
-    smtp_port = int(
-        os.getenv(
-            "MAIL_PORT",
-            "587"
-        )
-    )
-
-    smtp_username = os.getenv(
-        "MAIL_USERNAME",
-        ""
-    ).strip()
-
-    smtp_password = os.getenv(
-        "MAIL_PASSWORD",
-        ""
-    )
-
-    use_tls = (
-        os.getenv(
-            "MAIL_USE_TLS",
-            "true"
-        ).lower() == "true"
-    )
-
-    if not all([
-        smtp_host,
-        smtp_username,
-        smtp_password,
-        recipient,
-    ]):
-        return False, "SMTP is not configured."
-
-    msg = EmailMessage()
-
-    msg["Subject"] = subject
-    msg["From"] = smtp_username
-    msg["To"] = recipient
-
-    if reply_to:
-        msg["Reply-To"] = reply_to
-
-    msg.set_content(body)
+    if not api_key or not recipient:
+        return False, "Resend is not configured."
 
     try:
+        resend.api_key = api_key
 
-        with smtplib.SMTP(
-            smtp_host,
-            smtp_port,
-            timeout=20
-        ) as smtp:
+        email_data = {
+            "from": "Novera Energy & Technologies <notifications@send.noveraenergytech.com>",
+            "to": [recipient],
+            "subject": subject,
+            "text": body
+        }
 
-            if use_tls:
-                smtp.starttls()
+        if reply_to:
+            email_data["reply_to"] = reply_to
 
-            smtp.login(
-                smtp_username,
-                smtp_password
-            )
+        resend.Emails.send(email_data)
 
-            smtp.send_message(msg)
+app.logger.info("Resend email accepted successfully.")
 
         return True, None
 
     except Exception as error:
-
-        app.logger.exception(
-            "Email sending failed"
-        )
-
+        app.logger.exception("Resend email sending failed")
         return False, str(error)
 
 
@@ -1916,11 +1865,7 @@ def training_apply():
 
     email_sent = False
 
-    if (
-        os.getenv("MAIL_SERVER")
-        and os.getenv("MAIL_USERNAME")
-        and os.getenv("MAIL_PASSWORD")
-    ):
+   if os.getenv("RESEND_API_KEY"):
 
         email_sent, _ = send_training_application_email(
             application
@@ -2203,11 +2148,7 @@ def consultation_api():
 
     email_sent = False
 
-    if (
-        os.getenv("MAIL_SERVER")
-        and os.getenv("MAIL_USERNAME")
-        and os.getenv("MAIL_PASSWORD")
-    ):
+    if os.getenv("RESEND_API_KEY"):
 
         try:
 
