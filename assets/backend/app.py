@@ -961,14 +961,13 @@ def send_email(
 
         resend.Emails.send(email_data)
 
-app.logger.info("Resend email accepted successfully.")
+        app.logger.info("Resend email accepted successfully.")
 
         return True, None
 
     except Exception as error:
         app.logger.exception("Resend email sending failed")
         return False, str(error)
-
 
 def send_consultation_email(
     consultation
