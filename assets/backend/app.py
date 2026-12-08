@@ -2139,21 +2139,22 @@ def consultation_api():
     # 4. SEND EMAIL TO COMPANY
     # ========================================================
 
-   email_sent = False
+    email_sent = False
 
-if os.getenv("RESEND_API_KEY"):
-    try:
-        email_sent, _ = send_consultation_email(
-            consultation
-        )
+    if os.getenv("RESEND_API_KEY"):
+        try:
+            email_sent, _ = send_consultation_email(
+                consultation
+            )
 
-    except Exception as error:
-        print(
-            "[CONSULTATION EMAIL ERROR]",
-            error
-        )
+        except Exception as error:
+            print(
+                "[CONSULTATION EMAIL ERROR]",
+                error
+            )
 
-        email_sent = False
+            email_sent = False
+
     # ========================================================
     # 5. RECORD EMAIL STATUS
     # ========================================================
@@ -2161,7 +2162,6 @@ if os.getenv("RESEND_API_KEY"):
     db = get_db()
 
     try:
-
         db.execute(
             """
             UPDATE consultations
@@ -2179,7 +2179,6 @@ if os.getenv("RESEND_API_KEY"):
         db.commit()
 
     except Exception as error:
-
         db.rollback()
 
         print(
@@ -2188,10 +2187,7 @@ if os.getenv("RESEND_API_KEY"):
         )
 
     finally:
-
         close_db(db)
-
-
     # ========================================================
     # SUCCESS
     # ========================================================
