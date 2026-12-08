@@ -1858,46 +1858,45 @@ def training_apply():
         )
 
 
-    # --------------------------------------------------------
-    # EMAIL COMPANY
-    # --------------------------------------------------------
+           # --------------------------------------------------------
+        # EMAIL COMPANY
+        # --------------------------------------------------------
 
-   email_sent = False
+        email_sent = False
 
-if os.getenv("RESEND_API_KEY"):
-    email_sent, _ = send_training_application_email(
-        application
-    )
+        if os.getenv("RESEND_API_KEY"):
+            email_sent, _ = send_training_application_email(
+                application
+            )
 
-db = get_db()
+        db = get_db()
 
-try:
-    db.execute(
-        """
-        UPDATE training_applications
-        SET
-            email_sent = ?,
-            updated_at = ?
-        WHERE id = ?
-        """,
-        (
-            1 if email_sent else 0,
-            utc_now(),
-            application_db_id
-        )
-    )
+        try:
+            db.execute(
+                """
+                UPDATE training_applications
+                SET
+                    email_sent = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    1 if email_sent else 0,
+                    utc_now(),
+                    application_db_id
+                )
+            )
 
-    db.commit()
+            db.commit()
 
-except Exception:
-    db.rollback()
+        except Exception:
+            db.rollback()
 
-    app.logger.exception(
-        "Failed to update training email status."
-    )
+            app.logger.exception(
+                "Failed to update training email status."
+            )
 
         finally:
-
             close_db(db)
 
 
