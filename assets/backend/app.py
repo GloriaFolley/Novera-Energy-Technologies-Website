@@ -5712,6 +5712,75 @@ except Exception as startup_error:
 
 
 # ============================================================
+# TEMPORARY DATABASE DIAGNOSTIC
+# ============================================================
+
+@app.route("/admin/database-check")
+def database_check():
+
+    if not (
+        session.get("admin_id")
+        or session.get("md_id")
+    ):
+        return "Unauthorized", 401
+
+    db = get_db()
+
+    try:
+        tables = [
+            "admins",
+            "staff",
+            "consultations",
+            "training_applications",
+            "notifications",
+            "activity_logs"
+        ]
+        results = {}
+
+        for table in tables:
+
+            exists = db.execute(
+                """
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'table'
+                  AND name = ?
+                """,
+                (table,)
+            ).fetchone()
+
+            if exists:
+                count = db.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0]
+
+                results[table] = count
+
+            else:
+                results[table] = "Table not found"
+
+        return {
+            "database_path": str(DATABASE_PATH),
+            "database_exists": DATABASE_PATH.exists(),
+            "database_size_bytes": (
+                DATABASE_PATH.stat().st_size
+                if DATABASE_PATH.exists()
+                else 0
+            ),
+            "records": results
+        }
+
+    finally:
+        close_db(db)
+
+
+
+
+
+
+
+
+# ============================================================
 # RUN
 # ============================================================
 
