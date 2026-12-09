@@ -2,6 +2,7 @@ from pathlib import Path
 from functools import wraps
 from datetime import datetime, timezone, timedelta
 import os
+import hmac
 import resend
 import sqlite3
 import secrets
@@ -288,12 +289,44 @@ def init_database():
                 password_hash TEXT NOT NULL,
                 first_name TEXT,
                 last_name TEXT,
+                phone TEXT,
+                account_type TEXT NOT NULL DEFAULT 'ADMIN',
                 status TEXT DEFAULT 'Active',
                 created_at TEXT,
                 last_login TEXT
             )
         """)
 
+        # ====================================================
+        # ADMINS TABLE MIGRATION
+        # ====================================================
+
+        admin_columns = {
+            row["name"]
+            for row in db.execute(
+                "PRAGMA table_info(admins)"
+            ).fetchall()
+        }
+
+        if "phone" not in admin_columns:
+            db.execute("""
+                ALTER TABLE admins
+                ADD COLUMN phone TEXT
+            """)
+
+        if "account_type" not in admin_columns:
+            db.execute("""
+                ALTER TABLE admins
+                ADD COLUMN account_type TEXT NOT NULL DEFAULT 'ADMIN'
+            """)
+
+        # Allow only one Managing Director account.
+        db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_admins_single_md
+            ON admins(account_type)
+            WHERE account_type = 'MD'
+        """)
 
         # ====================================================
         # STAFF
@@ -768,7 +801,7 @@ def init_database():
             )
 
 
-        # ====================================================
+               # ====================================================
         # CREATE ADMIN FROM .ENV
         # ====================================================
 
@@ -782,7 +815,6 @@ def init_database():
             (ADMIN_EMAIL,)
         ).fetchone()
 
-
         if existing_admin is None:
 
             db.execute(
@@ -792,64 +824,30 @@ def init_database():
                     password_hash,
                     first_name,
                     last_name,
+                    account_type,
                     status,
                     created_at
                 )
-                VALUES (?, ?, ?, ?, 'Active', ?)
+                VALUES (?, ?, ?, ?, 'ADMIN', 'Active', ?)
                 """,
                 (
                     ADMIN_EMAIL,
-                    generate_password_hash(
-                        ADMIN_PASSWORD
-                    ),
+                    generate_password_hash(ADMIN_PASSWORD),
                     "System",
                     "Administrator",
                     utc_now()
                 )
             )
 
-            print()
-            print("=" * 65)
             print("NOVERA ADMIN ACCOUNT CREATED")
-            print("=" * 65)
-            print(f"Email    : {ADMIN_EMAIL}")
-            print("Password : Loaded from .env")
-            print("Status   : Active")
-            print("=" * 65)
-            print()
 
         else:
 
-            print()
-            print("=" * 65)
             print("NOVERA ADMIN ACCOUNT ALREADY EXISTS")
-            print("=" * 65)
-            print(f"Email    : {ADMIN_EMAIL}")
-            print("Password : Existing password retained")
-            print("Status   : Active")
-            print("=" * 65)
-            print()
-
 
         db.commit()
 
-        print(
-            f"[DATABASE] Ready: {DATABASE_PATH}"
-        )
-
-    except Exception as error:
-
-        db.rollback()
-
-        print()
-        print("[DATABASE INITIALIZATION ERROR]")
-        print(error)
-        print()
-
-        raise
-
-    finally:
-        close_db(db)
+        print(f"[DATABASE] Ready: {DATABASE_PATH}")
 
 
 # ============================================================
@@ -1197,9 +1195,7 @@ def inject_company_context():
 
 def current_admin():
 
-    admin_id = session.get(
-        "admin_id"
-    )
+    admin_id = session.get("admin_id")
 
     if not admin_id:
         return None
@@ -1213,6 +1209,7 @@ def current_admin():
             SELECT *
             FROM admins
             WHERE id = ?
+              AND account_type = 'ADMIN'
               AND status = 'Active'
             LIMIT 1
             """,
@@ -1257,9 +1254,7 @@ def admin_required(view):
 
 def current_staff():
 
-    staff_db_id = session.get(
-        "staff_db_id"
-    )
+    staff_db_id = session.get("staff_db_id")
 
     if not staff_db_id:
         return None
@@ -1273,6 +1268,7 @@ def current_staff():
             SELECT *
             FROM staff
             WHERE id = ?
+              AND status = 'Active'
             LIMIT 1
             """,
             (staff_db_id,)
@@ -1292,33 +1288,13 @@ def staff_required(view):
         staff = current_staff()
 
         if not staff:
-
             flash(
                 "Please log in as staff.",
                 "danger"
             )
+            return redirect(url_for("staff_login"))
 
-            return redirect(
-                url_for("staff_login")
-            )
-
-        if staff["status"] != "Active":
-
-            session.clear()
-
-            flash(
-                "Your staff account is not active.",
-                "danger"
-            )
-
-            return redirect(
-                url_for("staff_login")
-            )
-
-        return view(
-            *args,
-            **kwargs
-        )
+        return view(*args, **kwargs)
 
     return wrapped
 
@@ -1329,9 +1305,7 @@ def staff_required(view):
 
 def current_md():
 
-    md_id = session.get(
-        "md_id"
-    )
+    md_id = session.get("md_id")
 
     if not md_id:
         return None
@@ -1345,6 +1319,7 @@ def current_md():
             SELECT *
             FROM admins
             WHERE id = ?
+              AND account_type = 'MD'
               AND status = 'Active'
             LIMIT 1
             """,
@@ -1355,7 +1330,6 @@ def current_md():
 
     finally:
         close_db(db)
-
 
 def md_required(view):
 
@@ -2085,75 +2059,75 @@ def consultation_api():
             )
 
 
-        # ====================================================
-        # 3. ACTIVITY LOG
-        # ====================================================
+           # --------------------------------------------------------
+    # ACTIVITY LOG
+    # --------------------------------------------------------
+
+    try:
+
+        log_activity(
+            "public",
+            None,
+            "training_application",
+            (
+                "New training application received. "
+                f"Application ID: {application_id}. "
+                f"Program: {program}."
+            )
+        )
+
+    except Exception:
+
+        app.logger.exception(
+            "Failed to log training application activity."
+        )
+
+
+    # --------------------------------------------------------
+    # EMAIL COMPANY
+    # --------------------------------------------------------
+
+    email_sent = False
+
+    if os.getenv("RESEND_API_KEY"):
+        email_sent, _ = send_training_application_email(
+            application
+        )
+
+    db = get_db()
+
+    try:
 
         db.execute(
             """
-            INSERT INTO activity_logs (
-                actor_type,
-                actor_id,
-                action,
-                description,
-                created_at
-            )
-            VALUES (?, ?, ?, ?, ?)
+            UPDATE training_applications
+            SET
+                email_sent = ?,
+                updated_at = ?
+            WHERE id = ?
             """,
             (
-                "customer",
-                None,
-                "consultation_submitted",
-                (
-                    f"Consultation #{consultation_id} "
-                    f"submitted by {name}."
-                ),
-                created_at
+                1 if email_sent else 0,
+                utc_now(),
+                application_db_id
             )
         )
-
 
         db.commit()
 
-
-    except Exception as error:
+    except Exception:
 
         db.rollback()
 
-        print(
-            "[CONSULTATION DATABASE ERROR]",
-            error
+        app.logger.exception(
+            "Failed to update training email status."
         )
-
-        return jsonify(
-            success=False,
-            message="Could not save consultation request."
-        ), 500
 
     finally:
 
         close_db(db)
 
-
-    # ========================================================
-    # 4. SEND EMAIL TO COMPANY
-    # ========================================================
-
-    email_sent = False
-
-    if os.getenv("RESEND_API_KEY"):
-        try:
-            email_sent, _ = send_consultation_email(
-                consultation
-            )
-
-        except Exception as error:
-            print(
-                "[CONSULTATION EMAIL ERROR]",
-                error
-            )
-
-            email_sent = False
+   
 
     # ========================================================
     # 5. RECORD EMAIL STATUS
@@ -3107,7 +3081,6 @@ def staff_profile_photo(filename):
 
     return send_from_directory(PROFILE_PHOTO_DIR, requested_filename)
 
-
 # ============================================================
 # STAFF LOGOUT
 # ============================================================
@@ -3118,7 +3091,6 @@ def staff_logout():
     staff = current_staff()
 
     if staff:
-
         log_activity(
             "staff",
             staff["id"],
@@ -3128,93 +3100,176 @@ def staff_logout():
 
     session.clear()
 
-    flash(
-        "You have been logged out.",
-        "success"
-    )
+    flash("You have been logged out.", "success")
 
-    return redirect(
-        url_for("staff_login")
-    )
+    return redirect(url_for("staff_login"))
 
 
 # ============================================================
-# PASSWORD RESET
+# PASSWORD RESET HELPERS
 # ============================================================
 
 def make_reset_token():
     return secrets.token_urlsafe(32)
 
+
 def hash_reset_token(token):
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        token.encode("utf-8")
+    ).hexdigest()
+
 
 def password_reset_url(token):
+
     if PUBLIC_BASE_URL:
         return f"{PUBLIC_BASE_URL}/reset-password/{token}"
-    return url_for("reset_password", token=token, _external=True)
 
+    return url_for(
+        "reset_password",
+        token=token,
+        _external=True
+    )
+
+
+# ============================================================
+# FORGOT PASSWORD
+# ============================================================
 
 @app.route("/forgot-password", methods=["GET", "POST"])
 def forgot_password():
+
     if request.method == "GET":
         return render_template("forgot_password.html")
 
-    email = request.form.get("email", "").strip().lower()
+    email = request.form.get(
+        "email",
+        ""
+    ).strip().lower()
+
     if not email:
         flash("Please enter your email address.", "danger")
         return render_template("forgot_password.html")
 
     generic_message = (
-        "If an account with that email exists, a password reset link has been sent. "
+        "If an account with that email exists, "
+        "a password reset link has been sent. "
         "Please check the inbox."
     )
 
     db = get_db()
+
     try:
+
+        # ----------------------------------------------------
+        # CHECK STAFF ACCOUNT
+        # ----------------------------------------------------
+
         account = db.execute(
-            """SELECT id, first_name, email FROM staff
-               WHERE email IS NOT NULL AND TRIM(email) != ''
-               AND LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1""",
+            """
+            SELECT
+                id,
+                first_name,
+                email
+            FROM staff
+            WHERE email IS NOT NULL
+              AND TRIM(email) != ''
+              AND LOWER(TRIM(email)) = ?
+            LIMIT 1
+            """,
             (email,)
         ).fetchone()
+
         account_type = "staff" if account else None
 
+        # ----------------------------------------------------
+        # CHECK ADMIN OR MD ACCOUNT
+        # ----------------------------------------------------
+
         if not account:
+
             account = db.execute(
-                """SELECT id, first_name, email FROM admins
-                   WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1""",
+                """
+                SELECT
+                    id,
+                    first_name,
+                    email,
+                    account_type
+                FROM admins
+                WHERE LOWER(TRIM(email)) = ?
+                LIMIT 1
+                """,
                 (email,)
             ).fetchone()
-            account_type = "admin" if account else None
+
+            if account:
+
+                if account["account_type"] == "MD":
+                    account_type = "md"
+                else:
+                    account_type = "admin"
+
+        # ----------------------------------------------------
+        # CREATE RESET TOKEN
+        # ----------------------------------------------------
 
         if account and account_type:
+
             db.execute(
-                """UPDATE password_reset_tokens SET used_at = ?
-                   WHERE account_type = ? AND account_id = ? AND used_at IS NULL""",
-                (utc_now(), account_type, account["id"])
+                """
+                UPDATE password_reset_tokens
+                SET used_at = ?
+                WHERE account_type = ?
+                  AND account_id = ?
+                  AND used_at IS NULL
+                """,
+                (
+                    utc_now(),
+                    account_type,
+                    account["id"]
+                )
             )
 
             raw_token = make_reset_token()
+
+            expires_at = (
+                datetime.now(timezone.utc)
+                + timedelta(minutes=RESET_TOKEN_MINUTES)
+            ).isoformat()
+
             db.execute(
-                """INSERT INTO password_reset_tokens
-                   (account_type, account_id, token_hash, expires_at, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
+                """
+                INSERT INTO password_reset_tokens (
+                    account_type,
+                    account_id,
+                    token_hash,
+                    expires_at,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
                 (
                     account_type,
                     account["id"],
                     hash_reset_token(raw_token),
-                    (datetime.now(timezone.utc) + timedelta(minutes=RESET_TOKEN_MINUTES)).isoformat(),
+                    expires_at,
                     utc_now()
                 )
             )
+
             db.commit()
 
             reset_link = password_reset_url(raw_token)
-            first_name = account["first_name"] or "there"
-            send_email(
+
+            first_name = (
+                account["first_name"]
+                or "there"
+            )
+
+            email_sent = send_email(
                 account["email"],
                 f"{COMPANY_NAME} - Password Reset",
-                f"""Dear {first_name},
+                f"""
+Dear {first_name},
 
 A request was made to reset your {COMPANY_NAME} portal password.
 
@@ -3222,9 +3277,11 @@ Use the secure link below to create a new password:
 
 {reset_link}
 
-This link expires in {RESET_TOKEN_MINUTES} minutes and can only be used once.
+This link expires in {RESET_TOKEN_MINUTES} minutes
+and can only be used once.
 
-If you did not request this password reset, you can safely ignore this email.
+If you did not request this password reset,
+you can safely ignore this email.
 
 Regards,
 {COMPANY_NAME}
@@ -3238,87 +3295,290 @@ Portal Administration
                 "password_reset_requested",
                 "Password reset link requested."
             )
+
+            if not email_sent:
+                app.logger.warning(
+                    "Password reset email could not be sent."
+                )
+
     except Exception:
+
         db.rollback()
-        app.logger.exception("Password reset request failed.")
+
+        app.logger.exception(
+            "Password reset request failed."
+        )
+
     finally:
         close_db(db)
 
     flash(generic_message, "success")
+
     return render_template("forgot_password.html")
 
 
-@app.route("/reset-password/<token>", methods=["GET", "POST"])
+# ============================================================
+# RESET PASSWORD
+# ============================================================
+
+@app.route(
+    "/reset-password/<token>",
+    methods=["GET", "POST"]
+)
 def reset_password(token):
+
     if not token or len(token) > 200:
-        flash("This password reset link is invalid or has expired.", "danger")
+
+        flash(
+            "This password reset link is invalid or has expired.",
+            "danger"
+        )
+
         return redirect(url_for("forgot_password"))
 
     db = get_db()
+
     try:
+
         record = db.execute(
-            "SELECT * FROM password_reset_tokens WHERE token_hash = ? LIMIT 1",
+            """
+            SELECT *
+            FROM password_reset_tokens
+            WHERE token_hash = ?
+            LIMIT 1
+            """,
             (hash_reset_token(token),)
         ).fetchone()
 
         if not record:
-            flash("This password reset link is invalid or has expired.", "danger")
+
+            flash(
+                "This password reset link is invalid or has expired.",
+                "danger"
+            )
+
             return redirect(url_for("forgot_password"))
 
         if record["used_at"]:
-            flash("This password reset link has already been used.", "danger")
+
+            flash(
+                "This password reset link has already been used.",
+                "danger"
+            )
+
             return redirect(url_for("forgot_password"))
+
+        # ----------------------------------------------------
+        # CHECK TOKEN EXPIRY
+        # ----------------------------------------------------
 
         try:
-            expires_at = datetime.fromisoformat(record["expires_at"])
+
+            expires_at = datetime.fromisoformat(
+                record["expires_at"]
+            )
+
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(
+                    tzinfo=timezone.utc
+                )
+
         except (TypeError, ValueError):
-            expires_at = datetime.min.replace(tzinfo=timezone.utc)
+
+            expires_at = datetime.min.replace(
+                tzinfo=timezone.utc
+            )
 
         if expires_at <= datetime.now(timezone.utc):
-            db.execute("UPDATE password_reset_tokens SET used_at = ? WHERE id = ?", (utc_now(), record["id"]))
+
+            db.execute(
+                """
+                UPDATE password_reset_tokens
+                SET used_at = ?
+                WHERE id = ?
+                """,
+                (
+                    utc_now(),
+                    record["id"]
+                )
+            )
+
             db.commit()
-            flash("This password reset link has expired. Please request a new one.", "danger")
+
+            flash(
+                "This password reset link has expired. "
+                "Please request a new one.",
+                "danger"
+            )
+
             return redirect(url_for("forgot_password"))
 
-        if request.method == "GET":
-            return render_template("reset_password.html", token=token)
+        # ----------------------------------------------------
+        # DISPLAY RESET FORM
+        # ----------------------------------------------------
 
-        password = request.form.get("password", "")
-        confirm_password = request.form.get("confirm_password", "")
+        if request.method == "GET":
+
+            return render_template(
+                "reset_password.html",
+                token=token
+            )
+
+        # ----------------------------------------------------
+        # VALIDATE NEW PASSWORD
+        # ----------------------------------------------------
+
+        password = request.form.get(
+            "password",
+            ""
+        )
+
+        confirm_password = request.form.get(
+            "confirm_password",
+            ""
+        )
+
         if len(password) < 8:
-            flash("Password must be at least 8 characters.", "danger")
-            return render_template("reset_password.html", token=token)
+
+            flash(
+                "Password must be at least 8 characters.",
+                "danger"
+            )
+
+            return render_template(
+                "reset_password.html",
+                token=token
+            )
+
         if password != confirm_password:
-            flash("Passwords do not match.", "danger")
-            return render_template("reset_password.html", token=token)
+
+            flash(
+                "Passwords do not match.",
+                "danger"
+            )
+
+            return render_template(
+                "reset_password.html",
+                token=token
+            )
 
         password_hash = generate_password_hash(password)
+
         account_type = record["account_type"]
         account_id = record["account_id"]
 
+        # ----------------------------------------------------
+        # UPDATE THE CORRECT ACCOUNT
+        # ----------------------------------------------------
+
         if account_type == "staff":
-            db.execute("UPDATE staff SET password_hash = ? WHERE id = ?", (password_hash, account_id))
+
+            cursor = db.execute(
+                """
+                UPDATE staff
+                SET password_hash = ?
+                WHERE id = ?
+                """,
+                (
+                    password_hash,
+                    account_id
+                )
+            )
+
             login_endpoint = "staff_login"
-        elif account_type == "admin":
-            db.execute("UPDATE admins SET password_hash = ? WHERE id = ?", (password_hash, account_id))
-            login_endpoint = "admin_login"
+
+        elif account_type in ("admin", "md"):
+
+            cursor = db.execute(
+                """
+                UPDATE admins
+                SET password_hash = ?
+                WHERE id = ?
+                """,
+                (
+                    password_hash,
+                    account_id
+                )
+            )
+
+            if account_type == "md":
+                login_endpoint = "md_login"
+            else:
+                login_endpoint = "admin_login"
+
         else:
-            flash("This password reset link is invalid.", "danger")
+
+            flash(
+                "This password reset link is invalid.",
+                "danger"
+            )
+
             return redirect(url_for("forgot_password"))
 
+        if cursor.rowcount == 0:
+
+            flash(
+                "The account could not be found. "
+                "Please request a new reset link.",
+                "danger"
+            )
+
+            return redirect(url_for("forgot_password"))
+
+        # ----------------------------------------------------
+        # MARK RESET TOKENS AS USED
+        # ----------------------------------------------------
+
         now = utc_now()
-        db.execute("UPDATE password_reset_tokens SET used_at = ? WHERE account_type = ? AND account_id = ? AND used_at IS NULL", (now, account_type, account_id))
+
+        db.execute(
+            """
+            UPDATE password_reset_tokens
+            SET used_at = ?
+            WHERE account_type = ?
+              AND account_id = ?
+              AND used_at IS NULL
+            """,
+            (
+                now,
+                account_type,
+                account_id
+            )
+        )
+
         db.commit()
 
-        log_activity(account_type, account_id, "password_reset_completed", "Portal password was reset successfully.")
-        flash("Your password has been reset successfully. You can now log in.", "success")
+        log_activity(
+            account_type,
+            account_id,
+            "password_reset_completed",
+            "Portal password was reset successfully."
+        )
+
+        flash(
+            "Your password has been reset successfully. "
+            "You can now log in.",
+            "success"
+        )
+
         return redirect(url_for(login_endpoint))
 
     except Exception:
+
         db.rollback()
-        app.logger.exception("Password reset failed.")
-        flash("We could not reset your password. Please request a new reset link.", "danger")
+
+        app.logger.exception(
+            "Password reset failed."
+        )
+
+        flash(
+            "We could not reset your password. "
+            "Please request a new reset link.",
+            "danger"
+        )
+
         return redirect(url_for("forgot_password"))
+
     finally:
         close_db(db)
 
@@ -3334,11 +3594,7 @@ def reset_password(token):
 def admin_login():
 
     if request.method == "GET":
-
-        return render_template(
-            "admin_login.html"
-        )
-
+        return render_template("admin_login.html")
 
     email = request.form.get(
         "email",
@@ -3350,7 +3606,6 @@ def admin_login():
         ""
     )
 
-
     if not email or not password:
 
         flash(
@@ -3358,27 +3613,23 @@ def admin_login():
             "danger"
         )
 
-        return render_template(
-            "admin_login.html"
-        )
-
+        return render_template("admin_login.html")
 
     db = get_db()
 
     try:
 
+        # Only System Administrator accounts can use this login.
         admin = db.execute(
             """
             SELECT *
             FROM admins
-            WHERE LOWER(email) = LOWER(?)
+            WHERE LOWER(TRIM(email)) = ?
+              AND account_type = 'ADMIN'
             LIMIT 1
             """,
-            (
-                email,
-            )
+            (email,)
         ).fetchone()
-
 
         if not admin:
 
@@ -3387,10 +3638,7 @@ def admin_login():
                 "danger"
             )
 
-            return render_template(
-                "admin_login.html"
-            )
-
+            return render_template("admin_login.html")
 
         if not check_password_hash(
             admin["password_hash"],
@@ -3402,10 +3650,7 @@ def admin_login():
                 "danger"
             )
 
-            return render_template(
-                "admin_login.html"
-            )
-
+            return render_template("admin_login.html")
 
         if admin["status"] != "Active":
 
@@ -3414,10 +3659,7 @@ def admin_login():
                 "danger"
             )
 
-            return render_template(
-                "admin_login.html"
-            )
-
+            return render_template("admin_login.html")
 
         db.execute(
             """
@@ -3433,17 +3675,13 @@ def admin_login():
 
         db.commit()
 
-
         session.clear()
 
         session["admin_id"] = admin["id"]
         session["admin_email"] = admin["email"]
 
-
     finally:
-
         close_db(db)
-
 
     log_activity(
         "admin",
@@ -3452,10 +3690,7 @@ def admin_login():
         "Administrator logged in."
     )
 
-
-    return redirect(
-        url_for("admin_dashboard")
-    )
+    return redirect(url_for("admin_dashboard"))
 
 
 # ============================================================
@@ -3471,10 +3706,7 @@ def admin_dashboard():
     try:
 
         total_staff = db.execute(
-            """
-            SELECT COUNT(*)
-            FROM staff
-            """
+            "SELECT COUNT(*) FROM staff"
         ).fetchone()[0]
 
         active_staff = db.execute(
@@ -3501,12 +3733,8 @@ def admin_dashboard():
             """
         ).fetchone()[0]
 
-
         total_consultations = db.execute(
-            """
-            SELECT COUNT(*)
-            FROM consultations
-            """
+            "SELECT COUNT(*) FROM consultations"
         ).fetchone()[0]
 
         new_consultations = db.execute(
@@ -3551,34 +3779,27 @@ def admin_dashboard():
             """
         ).fetchone()[0]
 
-
         recent_consultations = db.execute(
             """
             SELECT
                 c.*,
-
                 s.first_name AS assigned_first_name,
                 s.last_name AS assigned_last_name,
                 s.email AS assigned_staff_email,
                 s.staff_id AS assigned_staff_code,
-
                 s.first_name AS staff_first_name,
                 s.last_name AS staff_last_name,
                 s.email AS staff_email
-
             FROM consultations c
-
             LEFT JOIN staff s
                 ON s.id = COALESCE(
                     c.assigned_staff_id,
                     c.assigned_to
                 )
-
             ORDER BY c.id DESC
             LIMIT 10
             """
         ).fetchall()
-
 
         recent_staff = db.execute(
             """
@@ -3589,13 +3810,11 @@ def admin_dashboard():
             """
         ).fetchall()
 
-
         stats = {
             "total_staff": total_staff,
             "active_staff": active_staff,
             "pending_staff": pending_staff,
             "disabled_staff": disabled_staff,
-
             "total_consultations": total_consultations,
             "new_consultations": new_consultations,
             "in_progress_consultations": in_progress_consultations,
@@ -3605,29 +3824,22 @@ def admin_dashboard():
         }
 
     finally:
-
         close_db(db)
-
 
     return render_template(
         "admin_dashboard.html",
-
         total_staff=total_staff,
         active_staff=active_staff,
         pending_staff=pending_staff,
         disabled_staff=disabled_staff,
-
         total_consultations=total_consultations,
         new_consultations=new_consultations,
         in_progress_consultations=in_progress_consultations,
         closed_consultations=closed_consultations,
-
         unassigned_consultations=unassigned_consultations,
         assigned_consultations=assigned_consultations,
-
         recent_consultations=recent_consultations,
         recent_staff=recent_staff,
-
         stats=stats
     )
 
@@ -3643,7 +3855,6 @@ def admin_staff():
     db = get_db()
 
     try:
-
         staff = db.execute(
             """
             SELECT *
@@ -3653,9 +3864,7 @@ def admin_staff():
         ).fetchall()
 
     finally:
-
         close_db(db)
-
 
     return render_template(
         "admin_staff.html",
@@ -3667,18 +3876,13 @@ def admin_staff():
 # ADMIN STAFF VIEW
 # ============================================================
 
-@app.route(
-    "/admin/staff/<int:staff_id>"
-)
+@app.route("/admin/staff/<int:staff_id>")
 @admin_required
-def admin_staff_view(
-    staff_id
-):
+def admin_staff_view(staff_id):
 
     db = get_db()
 
     try:
-
         staff = db.execute(
             """
             SELECT *
@@ -3686,15 +3890,11 @@ def admin_staff_view(
             WHERE id = ?
             LIMIT 1
             """,
-            (
-                staff_id,
-            )
+            (staff_id,)
         ).fetchone()
 
     finally:
-
         close_db(db)
-
 
     if not staff:
 
@@ -3703,10 +3903,7 @@ def admin_staff_view(
             "danger"
         )
 
-        return redirect(
-            url_for("admin_staff")
-        )
-
+        return redirect(url_for("admin_staff"))
 
     return render_template(
         "admin_staff_view.html",
@@ -3723,27 +3920,21 @@ def admin_staff_view(
     methods=["POST"]
 )
 @admin_required
-def admin_staff_action(
-    staff_id
-):
+def admin_staff_action(staff_id):
 
     action = request.form.get(
         "action",
         ""
     ).strip().lower()
 
-
     if action not in (
         "approve",
         "reject",
         "disable",
-        "activate",
+        "activate"
     ):
 
-        flash(
-            "Invalid staff action.",
-            "danger"
-        )
+        flash("Invalid staff action.", "danger")
 
         return redirect(
             url_for(
@@ -3751,7 +3942,6 @@ def admin_staff_action(
                 staff_id=staff_id
             )
         )
-
 
     db = get_db()
 
@@ -3764,39 +3954,25 @@ def admin_staff_action(
             WHERE id = ?
             LIMIT 1
             """,
-            (
-                staff_id,
-            )
+            (staff_id,)
         ).fetchone()
-
 
         if not staff:
 
-            flash(
-                "Staff member not found.",
-                "danger"
-            )
+            flash("Staff member not found.", "danger")
 
-            return redirect(
-                url_for("admin_staff")
-            )
-
+            return redirect(url_for("admin_staff"))
 
         new_status = {
             "approve": "Active",
             "reject": "Rejected",
             "disable": "Disabled",
-            "activate": "Active",
+            "activate": "Active"
         }[action]
-
 
         email = staff["email"]
 
-
-        if (
-            action in ("approve", "activate")
-            and not email
-        ):
+        if action in ("approve", "activate") and not email:
 
             email = generate_staff_email(
                 staff["first_name"],
@@ -3804,11 +3980,7 @@ def admin_staff_action(
                 staff["staff_id"]
             )
 
-
-        if action in (
-            "approve",
-            "activate"
-        ):
+        if action in ("approve", "activate"):
 
             db.execute(
                 """
@@ -3843,22 +4015,17 @@ def admin_staff_action(
                 )
             )
 
-
         db.commit()
 
-
     finally:
-
         close_db(db)
-
 
     action_description = {
         "approve": "Staff account approved.",
         "reject": "Staff account rejected.",
         "disable": "Staff account disabled.",
-        "activate": "Staff account activated.",
+        "activate": "Staff account activated."
     }[action]
-
 
     log_activity(
         "admin",
@@ -3870,24 +4037,15 @@ def admin_staff_action(
         )
     )
 
-
-    if action in (
-        "approve",
-        "activate"
-    ):
+    if action in ("approve", "activate"):
 
         create_notification(
             staff_id,
             "Account Activated",
-            (
-                "Your Novera staff account "
-                "has been activated."
-            )
+            "Your Novera staff account has been activated."
         )
 
-
         if email:
-
             send_email(
                 email,
                 "Novera Staff Account Activated",
@@ -3903,12 +4061,7 @@ You can now log in to the staff portal.
 """
             )
 
-
-    flash(
-        action_description,
-        "success"
-    )
-
+    flash(action_description, "success")
 
     return redirect(
         url_for(
@@ -3922,37 +4075,157 @@ You can now log in to the staff portal.
 # ADMIN STAFF PROMOTION
 # ============================================================
 
-@app.route("/admin/staff/<int:staff_id>/promote", methods=["POST"])
+@app.route(
+    "/admin/staff/<int:staff_id>/promote",
+    methods=["POST"]
+)
 @admin_required
 def admin_staff_promote(staff_id):
-    new_position = request.form.get("position", "").strip()
-    new_department = request.form.get("department", "").strip()
+
+    new_position = request.form.get(
+        "position",
+        ""
+    ).strip()
+
+    new_department = request.form.get(
+        "department",
+        ""
+    ).strip()
+
     if not new_position:
-        flash("Please enter the new position.", "danger")
-        return redirect(url_for("admin_staff_view", staff_id=staff_id))
+
+        flash(
+            "Please enter the new position.",
+            "danger"
+        )
+
+        return redirect(
+            url_for(
+                "admin_staff_view",
+                staff_id=staff_id
+            )
+        )
 
     db = get_db()
+
     try:
-        staff = db.execute("SELECT * FROM staff WHERE id = ? LIMIT 1", (staff_id,)).fetchone()
+
+        staff = db.execute(
+            """
+            SELECT *
+            FROM staff
+            WHERE id = ?
+            LIMIT 1
+            """,
+            (staff_id,)
+        ).fetchone()
+
         if not staff:
+
             flash("Staff member not found.", "danger")
+
             return redirect(url_for("admin_staff"))
+
         old_position = staff["position"] or "Not assigned"
         old_department = staff["department"] or "Not assigned"
+
         if new_department:
-            db.execute("UPDATE staff SET position = ?, department = ? WHERE id = ?", (new_position, new_department, staff_id))
+
+            db.execute(
+                """
+                UPDATE staff
+                SET position = ?,
+                    department = ?
+                WHERE id = ?
+                """,
+                (
+                    new_position,
+                    new_department,
+                    staff_id
+                )
+            )
+
         else:
-            db.execute("UPDATE staff SET position = ? WHERE id = ?", (new_position, staff_id))
+
+            db.execute(
+                """
+                UPDATE staff
+                SET position = ?
+                WHERE id = ?
+                """,
+                (
+                    new_position,
+                    staff_id
+                )
+            )
+
         db.commit()
+
     finally:
         close_db(db)
 
-    log_activity("admin", session["admin_id"], "staff_promoted", f"Staff ID {staff['staff_id']} promoted. Position: {old_position} -> {new_position}. Department: {old_department} -> {new_department or old_department}.")
-    create_notification(staff_id, "Position Updated", f"Your position has been updated to {new_position}." + (f" Department: {new_department}." if new_department else ""))
+    log_activity(
+        "admin",
+        session["admin_id"],
+        "staff_promoted",
+        (
+            f"Staff ID {staff['staff_id']} promoted. "
+            f"Position: {old_position} -> {new_position}. "
+            f"Department: {old_department} -> "
+            f"{new_department or old_department}."
+        )
+    )
+
+    create_notification(
+        staff_id,
+        "Position Updated",
+        (
+            f"Your position has been updated to {new_position}."
+            + (
+                f" Department: {new_department}."
+                if new_department
+                else ""
+            )
+        )
+    )
+
     if staff["email"]:
-        send_email(staff["email"], f"{COMPANY_NAME} - Position Updated", f"Dear {staff['first_name']},\n\nYour position in the {COMPANY_NAME} staff portal has been updated.\n\nNew Position:\n{new_position}\n\n" + (f"Department:\n{new_department}\n\n" if new_department else "") + f"Your updated details will appear automatically in your staff portal.\n\nRegards,\n{COMPANY_NAME}\nPortal Administration\n")
-    flash(f"{staff['first_name']} {staff['last_name']} has been promoted successfully.", "success")
-    return redirect(url_for("admin_staff_view", staff_id=staff_id))
+
+        send_email(
+            staff["email"],
+            f"{COMPANY_NAME} - Position Updated",
+            f"""
+Dear {staff['first_name']},
+
+Your position in the {COMPANY_NAME} staff portal
+has been updated.
+
+New Position:
+{new_position}
+
+{"Department:" + chr(10) + new_department if new_department else ""}
+
+Your updated details will appear automatically
+in your staff portal.
+
+Regards,
+{COMPANY_NAME}
+Portal Administration
+"""
+        )
+
+    flash(
+        f"{staff['first_name']} {staff['last_name']} "
+        "has been promoted successfully.",
+        "success"
+    )
+
+    return redirect(
+        url_for(
+            "admin_staff_view",
+            staff_id=staff_id
+        )
+    )
 
 
 # ============================================================
@@ -3971,32 +4244,25 @@ def admin_consultations():
             """
             SELECT
                 c.*,
-
                 s.first_name AS assigned_first_name,
                 s.last_name AS assigned_last_name,
                 s.email AS assigned_staff_email,
                 s.staff_id AS assigned_staff_code,
-
                 s.first_name AS staff_first_name,
                 s.last_name AS staff_last_name,
                 s.email AS staff_email
-
             FROM consultations c
-
             LEFT JOIN staff s
                 ON s.id = COALESCE(
                     c.assigned_staff_id,
                     c.assigned_to
                 )
-
             ORDER BY c.id DESC
             """
         ).fetchall()
 
     finally:
-
         close_db(db)
-
 
     return render_template(
         "admin_consultations.html",
@@ -4012,9 +4278,7 @@ def admin_consultations():
     "/admin/consultations/<int:consultation_id>"
 )
 @admin_required
-def admin_consultation_view(
-    consultation_id
-):
+def admin_consultation_view(consultation_id):
 
     db = get_db()
 
@@ -4024,38 +4288,28 @@ def admin_consultation_view(
             """
             SELECT
                 c.*,
-
                 s.first_name AS assigned_first_name,
                 s.last_name AS assigned_last_name,
                 s.staff_id AS assigned_staff_code,
                 s.email AS assigned_staff_email,
                 s.department AS assigned_department,
                 s.position AS assigned_position,
-
                 a.first_name AS assigned_by_first_name,
                 a.last_name AS assigned_by_last_name,
                 a.email AS assigned_by_email
-
             FROM consultations c
-
             LEFT JOIN staff s
                 ON s.id = COALESCE(
                     c.assigned_staff_id,
                     c.assigned_to
                 )
-
             LEFT JOIN admins a
                 ON a.id = c.assigned_by
-
             WHERE c.id = ?
-
             LIMIT 1
             """,
-            (
-                consultation_id,
-            )
+            (consultation_id,)
         ).fetchone()
-
 
         staff = db.execute(
             """
@@ -4068,19 +4322,14 @@ def admin_consultation_view(
                 department,
                 position,
                 status
-
             FROM staff
-
             WHERE status = 'Active'
-
             ORDER BY first_name, last_name
             """
         ).fetchall()
 
     finally:
-
         close_db(db)
-
 
     if not consultation:
 
@@ -4089,10 +4338,7 @@ def admin_consultation_view(
             "danger"
         )
 
-        return redirect(
-            url_for("admin_consultations")
-        )
-
+        return redirect(url_for("admin_consultations"))
 
     return render_template(
         "admin_consultation_view.html",
@@ -4110,20 +4356,15 @@ def admin_consultation_view(
     methods=["POST"]
 )
 @admin_required
-def admin_consultation_status(
-    consultation_id
-):
+def admin_consultation_status(consultation_id):
 
     status = request.form.get(
         "status",
         "New"
     ).strip()
 
-
     if status not in CONSULTATION_STATUSES:
-
         status = "New"
-
 
     db = get_db()
 
@@ -4135,23 +4376,14 @@ def admin_consultation_status(
             FROM consultations
             WHERE id = ?
             """,
-            (
-                consultation_id,
-            )
+            (consultation_id,)
         ).fetchone()
-
 
         if not consultation:
 
-            flash(
-                "Consultation not found.",
-                "danger"
-            )
+            flash("Consultation not found.", "danger")
 
-            return redirect(
-                url_for("admin_consultations")
-            )
-
+            return redirect(url_for("admin_consultations"))
 
         db.execute(
             """
@@ -4170,9 +4402,7 @@ def admin_consultation_status(
         db.commit()
 
     finally:
-
         close_db(db)
-
 
     log_activity(
         "admin",
@@ -4184,12 +4414,7 @@ def admin_consultation_status(
         )
     )
 
-
-    flash(
-        "Consultation status updated.",
-        "success"
-    )
-
+    flash("Consultation status updated.", "success")
 
     return redirect(
         url_for(
@@ -4199,9 +4424,7 @@ def admin_consultation_status(
     )
 
 
-admin_update_consultation_status = (
-    admin_consultation_status
-)
+admin_update_consultation_status = admin_consultation_status
 
 
 # ============================================================
@@ -4213,31 +4436,16 @@ admin_update_consultation_status = (
     methods=["POST"]
 )
 @admin_required
-def admin_consultation_assign(
-    consultation_id
-):
+def admin_consultation_assign(consultation_id):
 
-    assigned_staff_id = request.form.get(
-        "assigned_staff_id"
+    assigned_staff_id = (
+        request.form.get("assigned_staff_id")
+        or request.form.get("assigned_to")
     )
 
-    if not assigned_staff_id:
-
-        assigned_staff_id = request.form.get(
-            "assigned_to"
-        )
-
-
     try:
-
-        assigned_staff_id = int(
-            assigned_staff_id
-        )
-
-    except (
-        TypeError,
-        ValueError
-    ):
+        assigned_staff_id = int(assigned_staff_id)
+    except (TypeError, ValueError):
 
         flash(
             "Please select a valid staff member.",
@@ -4251,7 +4459,6 @@ def admin_consultation_assign(
             )
         )
 
-
     db = get_db()
 
     try:
@@ -4263,11 +4470,8 @@ def admin_consultation_assign(
             WHERE id = ?
             LIMIT 1
             """,
-            (
-                consultation_id,
-            )
+            (consultation_id,)
         ).fetchone()
-
 
         staff = db.execute(
             """
@@ -4277,23 +4481,14 @@ def admin_consultation_assign(
               AND status = 'Active'
             LIMIT 1
             """,
-            (
-                assigned_staff_id,
-            )
+            (assigned_staff_id,)
         ).fetchone()
-
 
         if not consultation:
 
-            flash(
-                "Consultation not found.",
-                "danger"
-            )
+            flash("Consultation not found.", "danger")
 
-            return redirect(
-                url_for("admin_consultations")
-            )
-
+            return redirect(url_for("admin_consultations"))
 
         if not staff:
 
@@ -4309,17 +4504,14 @@ def admin_consultation_assign(
                 )
             )
 
-
         db.execute(
             """
             UPDATE consultations
-            SET
-                assigned_staff_id = ?,
+            SET assigned_staff_id = ?,
                 assigned_to = ?,
                 assigned_by = ?,
                 assigned_at = ?,
                 updated_at = ?
-
             WHERE id = ?
             """,
             (
@@ -4332,30 +4524,21 @@ def admin_consultation_assign(
             )
         )
 
-
         db.commit()
 
-
     finally:
-
         close_db(db)
-
 
     create_notification(
         staff["id"],
         "Consultation Assigned",
-        (
-            f"Consultation #{consultation_id} "
-            "has been assigned to you."
-        )
+        f"Consultation #{consultation_id} has been assigned to you."
     )
-
 
     send_assignment_email(
         staff,
         consultation
     )
-
 
     log_activity(
         "admin",
@@ -4367,15 +4550,11 @@ def admin_consultation_assign(
         )
     )
 
-
     flash(
-        (
-            f"Consultation assigned to "
-            f"{staff['first_name']} {staff['last_name']}."
-        ),
+        f"Consultation assigned to "
+        f"{staff['first_name']} {staff['last_name']}.",
         "success"
     )
-
 
     return redirect(
         url_for(
@@ -4385,9 +4564,7 @@ def admin_consultation_assign(
     )
 
 
-admin_assign_consultation = (
-    admin_consultation_assign
-)
+admin_assign_consultation = admin_consultation_assign
 
 
 # ============================================================
@@ -4399,9 +4576,7 @@ admin_assign_consultation = (
     methods=["POST"]
 )
 @admin_required
-def admin_consultation_unassign(
-    consultation_id
-):
+def admin_consultation_unassign(consultation_id):
 
     db = get_db()
 
@@ -4414,34 +4589,23 @@ def admin_consultation_unassign(
             WHERE id = ?
             LIMIT 1
             """,
-            (
-                consultation_id,
-            )
+            (consultation_id,)
         ).fetchone()
-
 
         if not consultation:
 
-            flash(
-                "Consultation not found.",
-                "danger"
-            )
+            flash("Consultation not found.", "danger")
 
-            return redirect(
-                url_for("admin_consultations")
-            )
-
+            return redirect(url_for("admin_consultations"))
 
         db.execute(
             """
             UPDATE consultations
-            SET
-                assigned_staff_id = NULL,
+            SET assigned_staff_id = NULL,
                 assigned_to = NULL,
                 assigned_by = NULL,
                 assigned_at = NULL,
                 updated_at = ?
-
             WHERE id = ?
             """,
             (
@@ -4453,26 +4617,16 @@ def admin_consultation_unassign(
         db.commit()
 
     finally:
-
         close_db(db)
-
 
     log_activity(
         "admin",
         session["admin_id"],
         "consultation_unassigned",
-        (
-            f"Consultation #{consultation_id} "
-            "was unassigned."
-        )
+        f"Consultation #{consultation_id} was unassigned."
     )
 
-
-    flash(
-        "Consultation unassigned.",
-        "success"
-    )
-
+    flash("Consultation unassigned.", "success")
 
     return redirect(
         url_for(
@@ -4482,9 +4636,7 @@ def admin_consultation_unassign(
     )
 
 
-admin_unassign_consultation = (
-    admin_consultation_unassign
-)
+admin_unassign_consultation = admin_consultation_unassign
 
 
 # ============================================================
@@ -4496,9 +4648,7 @@ admin_unassign_consultation = (
     methods=["POST"]
 )
 @admin_required
-def admin_consultation_delete(
-    consultation_id
-):
+def admin_consultation_delete(consultation_id):
 
     db = get_db()
 
@@ -4511,66 +4661,41 @@ def admin_consultation_delete(
             WHERE id = ?
             LIMIT 1
             """,
-            (
-                consultation_id,
-            )
+            (consultation_id,)
         ).fetchone()
-
 
         if not consultation:
 
-            flash(
-                "Consultation not found.",
-                "danger"
-            )
+            flash("Consultation not found.", "danger")
 
-            return redirect(
-                url_for("admin_consultations")
-            )
-
+            return redirect(url_for("admin_consultations"))
 
         db.execute(
             """
             DELETE FROM consultations
             WHERE id = ?
             """,
-            (
-                consultation_id,
-            )
+            (consultation_id,)
         )
 
         db.commit()
 
     finally:
-
         close_db(db)
-
 
     log_activity(
         "admin",
         session["admin_id"],
         "consultation_deleted",
-        (
-            f"Consultation #{consultation_id} "
-            "was deleted."
-        )
+        f"Consultation #{consultation_id} was deleted."
     )
 
+    flash("Consultation deleted.", "success")
 
-    flash(
-        "Consultation deleted.",
-        "success"
-    )
+    return redirect(url_for("admin_consultations"))
 
 
-    return redirect(
-        url_for("admin_consultations")
-    )
-
-
-admin_delete_consultation = (
-    admin_consultation_delete
-)
+admin_delete_consultation = admin_consultation_delete
 
 
 # ============================================================
@@ -4583,7 +4708,6 @@ def admin_logout():
     admin = current_admin()
 
     if admin:
-
         log_activity(
             "admin",
             admin["id"],
@@ -4593,14 +4717,9 @@ def admin_logout():
 
     session.clear()
 
-    flash(
-        "Administrator logged out.",
-        "success"
-    )
+    flash("Administrator logged out.", "success")
 
-    return redirect(
-        url_for("admin_login")
-    )
+    return redirect(url_for("admin_login"))
 
 
 # ============================================================
@@ -4613,109 +4732,203 @@ def admin_logout():
 )
 def md_register():
 
-    if request.method == "GET":
-        return render_template(
-            "md_register.html"
-        )
-
-    email = request.form.get(
-        "email",
-        ""
-    ).strip().lower()
-
-    password = request.form.get(
-        "password",
-        ""
-    )
-
-    confirm_password = request.form.get(
-        "confirm_password",
-        ""
-    )
-
-    first_name = request.form.get(
-        "first_name",
-        ""
-    ).strip()
-
-    last_name = request.form.get(
-        "last_name",
-        ""
-    ).strip()
-
-
-    if not email:
-        flash(
-            "Email address is required.",
-            "danger"
-        )
-
-        return redirect(
-            url_for("md_register")
-        )
-
-
-    if not password:
-        flash(
-            "Password is required.",
-            "danger"
-        )
-
-        return redirect(
-            url_for("md_register")
-        )
-
-
-    if len(password) < 8:
-        flash(
-            "Password must be at least 8 characters.",
-            "danger"
-        )
-
-        return redirect(
-            url_for("md_register")
-        )
-
-
-    if password != confirm_password:
-        flash(
-            "Passwords do not match.",
-            "danger"
-        )
-
-        return redirect(
-            url_for("md_register")
-        )
-
-
     db = get_db()
 
     try:
 
-        existing = db.execute(
+        # Only one MD account is permitted.
+        existing_md = db.execute(
             """
             SELECT id
             FROM admins
-            WHERE LOWER(email) = LOWER(?)
+            WHERE account_type = 'MD'
             LIMIT 1
-            """,
-            (
-                email,
-            )
+            """
         ).fetchone()
 
+        if existing_md:
 
-        if existing:
+            flash(
+                "Managing Director registration is closed. "
+                "An MD account already exists.",
+                "warning"
+            )
+
+            return redirect(url_for("md_login"))
+
+        if request.method == "GET":
+            return render_template("md_register.html")
+
+        # ----------------------------------------------------
+        # COLLECT FORM DATA
+        # ----------------------------------------------------
+
+        email = request.form.get(
+            "email",
+            ""
+        ).strip().lower()
+
+        password = request.form.get(
+            "password",
+            ""
+        )
+
+        confirm_password = request.form.get(
+            "confirm_password",
+            ""
+        )
+
+        first_name = request.form.get(
+            "first_name",
+            ""
+        ).strip()
+
+        last_name = request.form.get(
+            "last_name",
+            ""
+        ).strip()
+
+        phone = request.form.get(
+            "phone",
+            ""
+        ).strip()
+
+        registration_key = request.form.get(
+            "registration_key",
+            ""
+        )
+
+        # ----------------------------------------------------
+        # VALIDATE REQUIRED FIELDS
+        # ----------------------------------------------------
+
+        if not all([
+            email,
+            password,
+            confirm_password,
+            first_name,
+            last_name,
+            phone,
+            registration_key
+        ]):
+
+            flash(
+                "Please complete all registration fields.",
+                "danger"
+            )
+
+            return redirect(url_for("md_register"))
+
+        if len(password) < 8:
+
+            flash(
+                "Password must contain at least 8 characters.",
+                "danger"
+            )
+
+            return redirect(url_for("md_register"))
+
+        if password != confirm_password:
+
+            flash(
+                "Passwords do not match.",
+                "danger"
+            )
+
+            return redirect(url_for("md_register"))
+
+        # ----------------------------------------------------
+        # VALIDATE REGISTRATION KEY
+        # ----------------------------------------------------
+
+        expected_key = os.environ.get(
+            "MD_REGISTRATION_KEY",
+            ""
+        )
+
+        if not expected_key:
+
+            flash(
+                "MD registration is not configured. "
+                "Please contact the system administrator.",
+                "danger"
+            )
+
+            return redirect(url_for("md_register"))
+
+        if not hmac.compare_digest(
+            registration_key,
+            expected_key
+        ):
+
+            flash(
+                "Invalid registration key.",
+                "danger"
+            )
+
+            return redirect(url_for("md_register"))
+
+        # ----------------------------------------------------
+        # PREVENT DUPLICATE EMAILS
+        # ----------------------------------------------------
+
+        db.execute("BEGIN IMMEDIATE")
+
+        existing_md = db.execute(
+            """
+            SELECT id
+            FROM admins
+            WHERE account_type = 'MD'
+            LIMIT 1
+            """
+        ).fetchone()
+
+        if existing_md:
+
+            db.rollback()
+
+            flash(
+                "MD registration is already closed.",
+                "warning"
+            )
+
+            return redirect(url_for("md_login"))
+
+        existing_admin_email = db.execute(
+            """
+            SELECT id
+            FROM admins
+            WHERE LOWER(TRIM(email)) = ?
+            LIMIT 1
+            """,
+            (email,)
+        ).fetchone()
+
+        existing_staff_email = db.execute(
+            """
+            SELECT id
+            FROM staff
+            WHERE email IS NOT NULL
+              AND LOWER(TRIM(email)) = ?
+            LIMIT 1
+            """,
+            (email,)
+        ).fetchone()
+
+        if existing_admin_email or existing_staff_email:
+
+            db.rollback()
 
             flash(
                 "An account with this email already exists.",
                 "danger"
             )
 
-            return redirect(
-                url_for("md_register")
-            )
+            return redirect(url_for("md_register"))
 
+        # ----------------------------------------------------
+        # CREATE MD ACCOUNT
+        # ----------------------------------------------------
 
         db.execute(
             """
@@ -4724,50 +4937,62 @@ def md_register():
                 password_hash,
                 first_name,
                 last_name,
+                phone,
+                account_type,
                 status,
                 created_at
             )
-            VALUES (?, ?, ?, ?, 'Active', ?)
+            VALUES (?, ?, ?, ?, ?, 'MD', 'Active', ?)
             """,
             (
                 email,
                 generate_password_hash(password),
-                first_name or "Management",
-                last_name or "Director",
+                first_name,
+                last_name,
+                phone,
                 utc_now()
             )
         )
 
         db.commit()
 
+        flash(
+            "Managing Director account created successfully. "
+            "You can now log in.",
+            "success"
+        )
+
+        return redirect(url_for("md_login"))
 
     except sqlite3.IntegrityError:
 
         db.rollback()
 
         flash(
-            "An account with this email already exists.",
+            "Registration could not be completed. "
+            "An account may already exist.",
             "danger"
         )
 
-        return redirect(
-            url_for("md_register")
+        return redirect(url_for("md_register"))
+
+    except Exception:
+
+        db.rollback()
+
+        app.logger.exception(
+            "Managing Director registration failed."
         )
 
+        flash(
+            "An unexpected error occurred during registration.",
+            "danger"
+        )
+
+        return redirect(url_for("md_register"))
 
     finally:
-
         close_db(db)
-
-
-    flash(
-        "Management account created successfully. You can now log in.",
-        "success"
-    )
-
-    return redirect(
-        url_for("md_login")
-    )
 
 
 # ============================================================
@@ -4781,11 +5006,7 @@ def md_register():
 def md_login():
 
     if request.method == "GET":
-
-        return render_template(
-            "md_login.html"
-        )
-
+        return render_template("md_login.html")
 
     email = request.form.get(
         "email",
@@ -4797,7 +5018,6 @@ def md_login():
         ""
     )
 
-
     if not email or not password:
 
         flash(
@@ -4805,10 +5025,7 @@ def md_login():
             "danger"
         )
 
-        return render_template(
-            "md_login.html"
-        )
-
+        return render_template("md_login.html")
 
     db = get_db()
 
@@ -4818,15 +5035,13 @@ def md_login():
             """
             SELECT *
             FROM admins
-            WHERE LOWER(email) = LOWER(?)
+            WHERE LOWER(TRIM(email)) = ?
+              AND account_type = 'MD'
               AND status = 'Active'
             LIMIT 1
             """,
-            (
-                email,
-            )
+            (email,)
         ).fetchone()
-
 
         if not md:
 
@@ -4835,10 +5050,7 @@ def md_login():
                 "danger"
             )
 
-            return render_template(
-                "md_login.html"
-            )
-
+            return render_template("md_login.html")
 
         if not check_password_hash(
             md["password_hash"],
@@ -4850,25 +5062,31 @@ def md_login():
                 "danger"
             )
 
-            return render_template(
-                "md_login.html"
-            )
+            return render_template("md_login.html")
 
+        db.execute(
+            """
+            UPDATE admins
+            SET last_login = ?
+            WHERE id = ?
+            """,
+            (
+                utc_now(),
+                md["id"]
+            )
+        )
+
+        db.commit()
 
         session.clear()
 
         session["md_id"] = md["id"]
         session["md_email"] = md["email"]
 
-
     finally:
-
         close_db(db)
 
-
-    return redirect(
-        url_for("md_dashboard")
-    )
+    return redirect(url_for("md_dashboard"))
 
 
 # ============================================================
@@ -4883,15 +5101,8 @@ def md_dashboard():
 
     try:
 
-        # ========================================================
-        # STAFF COUNTS
-        # ========================================================
-
         total_staff = db.execute(
-            """
-            SELECT COUNT(*)
-            FROM staff
-            """
+            "SELECT COUNT(*) FROM staff"
         ).fetchone()[0]
 
         pending_staff = db.execute(
@@ -4910,16 +5121,8 @@ def md_dashboard():
             """
         ).fetchone()[0]
 
-
-        # ========================================================
-        # CONSULTATION COUNTS
-        # ========================================================
-
         total_consultations = db.execute(
-            """
-            SELECT COUNT(*)
-            FROM consultations
-            """
+            "SELECT COUNT(*) FROM consultations"
         ).fetchone()[0]
 
         new_consultations = db.execute(
@@ -4955,11 +5158,6 @@ def md_dashboard():
             """
         ).fetchone()[0]
 
-
-        # ========================================================
-        # RECENT CONSULTATIONS
-        # ========================================================
-
         recent_consultations = db.execute(
             """
             SELECT *
@@ -4968,11 +5166,6 @@ def md_dashboard():
             LIMIT 10
             """
         ).fetchall()
-
-
-        # ========================================================
-        # RECENT STAFF
-        # ========================================================
 
         recent_staff = db.execute(
             """
@@ -4984,40 +5177,30 @@ def md_dashboard():
         ).fetchall()
 
     finally:
-
         close_db(db)
-
-
-    # ============================================================
-    # MD DASHBOARD
-    # ============================================================
 
     return render_template(
         "md_dashboard.html",
 
-        # Staff
         total_staff=total_staff,
         pending_staff=pending_staff,
         active_staff=active_staff,
 
-        # Compatibility with the existing dashboard/template
         consultations=new_consultations,
 
-        # Consultations
         total_consultations=total_consultations,
         new_consultations=new_consultations,
         in_progress_consultations=in_progress_consultations,
         closed_consultations=closed_consultations,
         unassigned_consultations=unassigned_consultations,
 
-        # Recent data
         recent_consultations=recent_consultations,
         recent_staff=recent_staff
     )
 
 
 # ============================================================
-# MD STAFF
+# MD STAFF LIST
 # ============================================================
 
 @app.route("/md/staff")
@@ -5027,7 +5210,6 @@ def md_staff():
     db = get_db()
 
     try:
-
         staff = db.execute(
             """
             SELECT *
@@ -5037,9 +5219,7 @@ def md_staff():
         ).fetchall()
 
     finally:
-
         close_db(db)
-
 
     return render_template(
         "md_staff.html",
@@ -5051,18 +5231,13 @@ def md_staff():
 # MD STAFF VIEW
 # ============================================================
 
-@app.route(
-    "/md/staff/<int:staff_id>"
-)
+@app.route("/md/staff/<int:staff_id>")
 @md_required
-def md_staff_view(
-    staff_id
-):
+def md_staff_view(staff_id):
 
     db = get_db()
 
     try:
-
         staff = db.execute(
             """
             SELECT *
@@ -5070,27 +5245,17 @@ def md_staff_view(
             WHERE id = ?
             LIMIT 1
             """,
-            (
-                staff_id,
-            )
+            (staff_id,)
         ).fetchone()
 
     finally:
-
         close_db(db)
-
 
     if not staff:
 
-        flash(
-            "Staff member not found.",
-            "danger"
-        )
+        flash("Staff member not found.", "danger")
 
-        return redirect(
-            url_for("md_staff")
-        )
-
+        return redirect(url_for("md_staff"))
 
     return render_template(
         "md_staff_view.html",
@@ -5105,6 +5270,7 @@ def md_staff_view(
 @app.route("/md/staff/<int:staff_id>/photo")
 @md_required
 def md_staff_photo(staff_id):
+
     db = get_db()
 
     try:
@@ -5117,21 +5283,22 @@ def md_staff_photo(staff_id):
             """,
             (staff_id,)
         ).fetchone()
+
     finally:
         close_db(db)
 
-    # Staff does not exist or has no profile photo
     if not staff or not staff["profile_photo"]:
         abort(404)
 
-    filename = secure_filename(staff["profile_photo"])
+    filename = secure_filename(
+        staff["profile_photo"]
+    )
 
     if not filename:
         abort(404)
 
     photo_path = PROFILE_PHOTO_DIR / filename
 
-    # Uploaded file does not exist
     if not photo_path.is_file():
         abort(404)
 
@@ -5139,6 +5306,7 @@ def md_staff_photo(staff_id):
         PROFILE_PHOTO_DIR,
         filename
     )
+
 
 # ============================================================
 # MD STAFF ACTION
@@ -5149,27 +5317,21 @@ def md_staff_photo(staff_id):
     methods=["POST"]
 )
 @md_required
-def md_staff_action(
-    staff_id
-):
+def md_staff_action(staff_id):
 
     action = request.form.get(
         "action",
         ""
     ).strip().lower()
 
-
     if action not in (
         "approve",
         "reject",
         "disable",
-        "activate",
+        "activate"
     ):
 
-        flash(
-            "Invalid staff action.",
-            "danger"
-        )
+        flash("Invalid staff action.", "danger")
 
         return redirect(
             url_for(
@@ -5177,7 +5339,6 @@ def md_staff_action(
                 staff_id=staff_id
             )
         )
-
 
     db = get_db()
 
@@ -5190,39 +5351,25 @@ def md_staff_action(
             WHERE id = ?
             LIMIT 1
             """,
-            (
-                staff_id,
-            )
+            (staff_id,)
         ).fetchone()
-
 
         if not staff:
 
-            flash(
-                "Staff member not found.",
-                "danger"
-            )
+            flash("Staff member not found.", "danger")
 
-            return redirect(
-                url_for("md_staff")
-            )
-
+            return redirect(url_for("md_staff"))
 
         new_status = {
             "approve": "Active",
             "reject": "Rejected",
             "disable": "Disabled",
-            "activate": "Active",
+            "activate": "Active"
         }[action]
-
 
         email = staff["email"]
 
-
-        if (
-            action in ("approve", "activate")
-            and not email
-        ):
+        if action in ("approve", "activate") and not email:
 
             email = generate_staff_email(
                 staff["first_name"],
@@ -5230,23 +5377,17 @@ def md_staff_action(
                 staff["staff_id"]
             )
 
-
-        if action in (
-            "approve",
-            "activate"
-        ):
+        if action in ("approve", "activate"):
 
             db.execute(
                 """
                 UPDATE staff
-                SET
-                    status = ?,
+                SET status = ?,
                     email = COALESCE(?, email),
                     approved_at = COALESCE(
                         approved_at,
                         ?
                     )
-
                 WHERE id = ?
                 """,
                 (
@@ -5271,13 +5412,10 @@ def md_staff_action(
                 )
             )
 
-
         db.commit()
 
     finally:
-
         close_db(db)
-
 
     log_activity(
         "md",
@@ -5289,21 +5427,13 @@ def md_staff_action(
         )
     )
 
-
-    if action in (
-        "approve",
-        "activate"
-    ):
+    if action in ("approve", "activate"):
 
         create_notification(
             staff_id,
             "Account Activated",
-            (
-                "Your Novera staff account "
-                "has been activated."
-            )
+            "Your Novera staff account has been activated."
         )
-
 
         if email:
 
@@ -5322,12 +5452,7 @@ You can now log in to the staff portal.
 """
             )
 
-
-    flash(
-        "Staff status updated.",
-        "success"
-    )
-
+    flash("Staff status updated.", "success")
 
     return redirect(
         url_for(
@@ -5338,40 +5463,160 @@ You can now log in to the staff portal.
 
 
 # ============================================================
-# ADMIN STAFF PROMOTION
+# MD STAFF PROMOTION
 # ============================================================
 
-@app.route("/md/staff/<int:staff_id>/promote", methods=["POST"])
+@app.route(
+    "/md/staff/<int:staff_id>/promote",
+    methods=["POST"]
+)
 @md_required
 def md_staff_promote(staff_id):
-    new_position = request.form.get("position", "").strip()
-    new_department = request.form.get("department", "").strip()
+
+    new_position = request.form.get(
+        "position",
+        ""
+    ).strip()
+
+    new_department = request.form.get(
+        "department",
+        ""
+    ).strip()
+
     if not new_position:
-        flash("Please enter the new position.", "danger")
-        return redirect(url_for("md_staff_view", staff_id=staff_id))
+
+        flash(
+            "Please enter the new position.",
+            "danger"
+        )
+
+        return redirect(
+            url_for(
+                "md_staff_view",
+                staff_id=staff_id
+            )
+        )
 
     db = get_db()
+
     try:
-        staff = db.execute("SELECT * FROM staff WHERE id = ? LIMIT 1", (staff_id,)).fetchone()
+
+        staff = db.execute(
+            """
+            SELECT *
+            FROM staff
+            WHERE id = ?
+            LIMIT 1
+            """,
+            (staff_id,)
+        ).fetchone()
+
         if not staff:
+
             flash("Staff member not found.", "danger")
+
             return redirect(url_for("md_staff"))
+
         old_position = staff["position"] or "Not assigned"
         old_department = staff["department"] or "Not assigned"
+
         if new_department:
-            db.execute("UPDATE staff SET position = ?, department = ? WHERE id = ?", (new_position, new_department, staff_id))
+
+            db.execute(
+                """
+                UPDATE staff
+                SET position = ?,
+                    department = ?
+                WHERE id = ?
+                """,
+                (
+                    new_position,
+                    new_department,
+                    staff_id
+                )
+            )
+
         else:
-            db.execute("UPDATE staff SET position = ? WHERE id = ?", (new_position, staff_id))
+
+            db.execute(
+                """
+                UPDATE staff
+                SET position = ?
+                WHERE id = ?
+                """,
+                (
+                    new_position,
+                    staff_id
+                )
+            )
+
         db.commit()
+
     finally:
         close_db(db)
 
-    log_activity("md", session["md_id"], "staff_promoted", f"Staff ID {staff['staff_id']} promoted. Position: {old_position} -> {new_position}. Department: {old_department} -> {new_department or old_department}.")
-    create_notification(staff_id, "Position Updated", f"Your position has been updated to {new_position}." + (f" Department: {new_department}." if new_department else ""))
+    log_activity(
+        "md",
+        session["md_id"],
+        "staff_promoted",
+        (
+            f"Staff ID {staff['staff_id']} promoted. "
+            f"Position: {old_position} -> {new_position}. "
+            f"Department: {old_department} -> "
+            f"{new_department or old_department}."
+        )
+    )
+
+    create_notification(
+        staff_id,
+        "Position Updated",
+        (
+            f"Your position has been updated to {new_position}."
+            + (
+                f" Department: {new_department}."
+                if new_department
+                else ""
+            )
+        )
+    )
+
     if staff["email"]:
-        send_email(staff["email"], f"{COMPANY_NAME} - Position Updated", f"Dear {staff['first_name']},\n\nYour position in the {COMPANY_NAME} staff portal has been updated.\n\nNew Position:\n{new_position}\n\n" + (f"Department:\n{new_department}\n\n" if new_department else "") + f"Your updated details will appear automatically in your staff portal.\n\nRegards,\n{COMPANY_NAME}\nPortal Administration\n")
-    flash(f"{staff['first_name']} {staff['last_name']} has been promoted successfully.", "success")
-    return redirect(url_for("md_staff_view", staff_id=staff_id))
+
+        send_email(
+            staff["email"],
+            f"{COMPANY_NAME} - Position Updated",
+            f"""
+Dear {staff['first_name']},
+
+Your position in the {COMPANY_NAME} staff portal
+has been updated.
+
+New Position:
+{new_position}
+
+{"Department:" + chr(10) + new_department if new_department else ""}
+
+Your updated details will appear automatically
+in your staff portal.
+
+Regards,
+{COMPANY_NAME}
+Portal Administration
+"""
+        )
+
+    flash(
+        f"{staff['first_name']} {staff['last_name']} "
+        "has been promoted successfully.",
+        "success"
+    )
+
+    return redirect(
+        url_for(
+            "md_staff_view",
+            staff_id=staff_id
+        )
+    )
 
 
 # ============================================================
@@ -5390,37 +5635,29 @@ def md_consultations():
             """
             SELECT
                 c.*,
-
                 s.first_name AS assigned_first_name,
                 s.last_name AS assigned_last_name,
                 s.staff_id AS assigned_staff_code,
                 s.email AS assigned_staff_email,
                 s.department AS assigned_department,
                 s.position AS assigned_position,
-
                 a.first_name AS assigned_by_first_name,
                 a.last_name AS assigned_by_last_name,
                 a.email AS assigned_by_email
-
             FROM consultations c
-
             LEFT JOIN staff s
                 ON s.id = COALESCE(
                     c.assigned_staff_id,
                     c.assigned_to
                 )
-
             LEFT JOIN admins a
                 ON a.id = c.assigned_by
-
             ORDER BY c.id DESC
             """
         ).fetchall()
 
     finally:
-
         close_db(db)
-
 
     return render_template(
         "md_consultations.html",
@@ -5436,9 +5673,7 @@ def md_consultations():
     "/md/consultations/<int:consultation_id>"
 )
 @md_required
-def md_consultation_view(
-    consultation_id
-):
+def md_consultation_view(consultation_id):
 
     db = get_db()
 
@@ -5448,54 +5683,37 @@ def md_consultation_view(
             """
             SELECT
                 c.*,
-
                 s.first_name AS assigned_first_name,
                 s.last_name AS assigned_last_name,
                 s.staff_id AS assigned_staff_code,
                 s.email AS assigned_staff_email,
                 s.department AS assigned_department,
                 s.position AS assigned_position,
-
                 a.first_name AS assigned_by_first_name,
                 a.last_name AS assigned_by_last_name,
                 a.email AS assigned_by_email
-
             FROM consultations c
-
             LEFT JOIN staff s
                 ON s.id = COALESCE(
                     c.assigned_staff_id,
                     c.assigned_to
                 )
-
             LEFT JOIN admins a
                 ON a.id = c.assigned_by
-
             WHERE c.id = ?
-
             LIMIT 1
             """,
-            (
-                consultation_id,
-            )
+            (consultation_id,)
         ).fetchone()
 
     finally:
-
         close_db(db)
-
 
     if not consultation:
 
-        flash(
-            "Consultation not found.",
-            "danger"
-        )
+        flash("Consultation not found.", "danger")
 
-        return redirect(
-            url_for("md_consultations")
-        )
-
+        return redirect(url_for("md_consultations"))
 
     return render_template(
         "md_consultation_view.html",
@@ -5504,7 +5722,7 @@ def md_consultation_view(
 
 
 # ============================================================
-# MD CONSULTATION MUTATION COMPATIBILITY ROUTES
+# MD CONSULTATION ASSIGN - READ ONLY
 # ============================================================
 
 @app.route(
@@ -5512,9 +5730,7 @@ def md_consultation_view(
     methods=["POST"]
 )
 @md_required
-def md_consultation_assign(
-    consultation_id
-):
+def md_consultation_assign(consultation_id):
 
     flash(
         "Management consultation view is read-only.",
@@ -5528,15 +5744,17 @@ def md_consultation_assign(
         )
     )
 
+
+# ============================================================
+# MD CONSULTATION UNASSIGN - READ ONLY
+# ============================================================
 
 @app.route(
     "/md/consultations/<int:consultation_id>/unassign",
     methods=["POST"]
 )
 @md_required
-def md_consultation_unassign(
-    consultation_id
-):
+def md_consultation_unassign(consultation_id):
 
     flash(
         "Management consultation view is read-only.",
@@ -5551,14 +5769,16 @@ def md_consultation_unassign(
     )
 
 
+# ============================================================
+# MD CONSULTATION STATUS - READ ONLY
+# ============================================================
+
 @app.route(
     "/md/consultations/<int:consultation_id>/status",
     methods=["POST"]
 )
 @md_required
-def md_consultation_status(
-    consultation_id
-):
+def md_consultation_status(consultation_id):
 
     flash(
         "Management consultation view is read-only.",
@@ -5580,24 +5800,25 @@ def md_consultation_status(
 @app.route("/md/logout")
 def md_logout():
 
-    session.pop(
-        "md_id",
-        None
-    )
+    md = current_md()
 
-    session.pop(
-        "md_email",
-        None
-    )
+    if md:
+
+        log_activity(
+            "md",
+            md["id"],
+            "md_logout",
+            "Managing Director logged out."
+        )
+
+    session.clear()
 
     flash(
         "Management logged out.",
         "success"
     )
 
-    return redirect(
-        url_for("md_login")
-    )
+    return redirect(url_for("md_login"))
 
 
 # ============================================================
@@ -5608,12 +5829,8 @@ def md_logout():
 def not_found(error):
 
     return (
-        render_template(
-            "404.html"
-        )
-        if (
-            TEMPLATES_DIR / "404.html"
-        ).exists()
+        render_template("404.html")
+        if (TEMPLATES_DIR / "404.html").exists()
         else "Page not found.",
         404
     )
@@ -5631,26 +5848,28 @@ def internal_error(error):
     )
 
     return (
-        render_template(
-            "500.html"
-        )
-        if (
-            TEMPLATES_DIR / "500.html"
-        ).exists()
+        render_template("500.html")
+        if (TEMPLATES_DIR / "500.html").exists()
         else "Internal server error.",
         500
     )
-#robots text
-#==================================
-@app.route('/robots.txt')
+
+
+# ============================================================
+# ROBOTS.TXT
+# ============================================================
+
+@app.route("/robots.txt")
 def robots_txt():
+
     content = """User-agent: *
 Allow: /
 
 Sitemap: https://noveraenergytech.com/sitemap.xml
 """
+
     return content, 200, {
-        'Content-Type': 'text/plain; charset=utf-8'
+        "Content-Type": "text/plain; charset=utf-8"
     }
 
 
@@ -5664,33 +5883,34 @@ def sitemap():
     from flask import Response
 
     sitemap_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 
-        <url>
-            <loc>https://noveraenergytech.com/</loc>
-            <priority>1.0</priority>
-        </url>
+    <url>
+        <loc>https://noveraenergytech.com/</loc>
+        <priority>1.0</priority>
+    </url>
 
-        <url>
-            <loc>https://noveraenergytech.com/company-profile</loc>
-            <priority>0.7</priority>
-        </url>
+    <url>
+        <loc>https://noveraenergytech.com/company-profile</loc>
+        <priority>0.7</priority>
+    </url>
 
-        <url>
-            <loc>https://noveraenergytech.com/privacy-policy</loc>
-            <priority>0.5</priority>
-        </url>
+    <url>
+        <loc>https://noveraenergytech.com/privacy-policy</loc>
+        <priority>0.5</priority>
+    </url>
 
-    </urlset>
-    """
+</urlset>
+"""
 
     return Response(
         sitemap_xml,
         mimetype="application/xml"
     )
 
+
 # ============================================================
-# STARTUP
+# DATABASE STARTUP
 # ============================================================
 
 try:
@@ -5718,23 +5938,24 @@ except Exception as startup_error:
 @app.route("/admin/database-check")
 def database_check():
 
-    if not (
-        session.get("admin_id")
-        or session.get("md_id")
-    ):
+    # Allow only authenticated System Administrator or MD.
+    if not current_admin() and not current_md():
         return "Unauthorized", 401
 
     db = get_db()
 
     try:
+
         tables = [
             "admins",
             "staff",
             "consultations",
             "training_applications",
             "notifications",
-            "activity_logs"
+            "activity_logs",
+            "password_reset_tokens"
         ]
+
         results = {}
 
         for table in tables:
@@ -5750,6 +5971,7 @@ def database_check():
             ).fetchone()
 
             if exists:
+
                 count = db.execute(
                     f"SELECT COUNT(*) FROM {table}"
                 ).fetchone()[0]
@@ -5757,6 +5979,7 @@ def database_check():
                 results[table] = count
 
             else:
+
                 results[table] = "Table not found"
 
         return {
@@ -5774,12 +5997,6 @@ def database_check():
         close_db(db)
 
 
-
-
-
-
-
-
 # ============================================================
 # RUN
 # ============================================================
@@ -5791,30 +6008,38 @@ if __name__ == "__main__":
     print("NOVERA ENERGY & TECHNOLOGIES")
     print("BACKEND SERVER")
     print("=" * 65)
+
     print(f"Database : {DATABASE_PATH}")
     print(f"Templates: {TEMPLATES_DIR}")
     print(f"Website  : {INDEX_FILE}")
     print(f"Logo     : {LOGO_PATH}")
+
     print("=" * 65)
+
     print("Website:")
     print("http://127.0.0.1:5000/")
     print()
+
     print("Training Application:")
     print("http://127.0.0.1:5000/training/apply")
     print()
-    print("Admin:")
+
+    print("System Administrator:")
     print("http://127.0.0.1:5000/admin/login")
     print()
+
     print("Staff:")
     print("http://127.0.0.1:5000/staff/login")
     print()
-    print("MD:")
+
+    print("Managing Director:")
     print("http://127.0.0.1:5000/md/login")
+
     print("=" * 65)
     print()
 
     app.run(
         host="0.0.0.0",
         port=5000,
-        debug=True
+        debug=False
     )
